@@ -19,11 +19,19 @@
 #include <cwchar>
 #include <cstdio>
 #include <string>
+#include "sha256.h"
+
+#ifndef LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+#define LOAD_LIBRARY_SEARCH_APPLICATION_DIR 0x00000200
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
 
 using namespace Gdiplus;
 
 #define APP_TITLE     L"文字放大镜"
-#define APP_VERSION   L"0.9.0"
+#define APP_VERSION   L"1.0.0"
 #define VER_JSON_URL  L"https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define VER_EXE_URL   L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.exe"
 #define WM_TRAYMSG    (WM_APP + 1)
@@ -38,11 +46,9 @@ using namespace Gdiplus;
 // ------------------------------------------------------------------ 状态
 
 static HWND      g_hwnd   = nullptr;   // 圆圈宿主窗口
-static HWND      g_hMag   = nullptr;   // 系统放大镜控件
 static HWND      g_hChip  = nullptr;   // 关闭按钮
 static HWND      g_hSet   = nullptr;   // 设置面板
 static HINSTANCE g_hinst  = nullptr;
-static WNDPROC   g_oldMagProc = nullptr;
 
 static double    g_scale  = 3.0;
 static const double kMinScale = 1.5, kMaxScale = 6.0;
@@ -56,23 +62,18 @@ static UINT      g_dpi = 96;
 static ULONG_PTR g_gdip = 0;
 static NOTIFYICONDATAW g_nid;
 static bool      g_tray = false;
-static bool      g_magOk = false;
-
-// 放大镜 DLL
-static BOOL (WINAPI *pMagInit)() = nullptr;
-static BOOL (WINAPI *pMagUninit)() = nullptr;
-static BOOL (WINAPI *pMagSetSource)(HWND, const RECT*) = nullptr;
-static BOOL (WINAPI *pMagSetXform)(HWND, const MAGTRANSFORM*) = nullptr;
-static BOOL (WINAPI *pMagSetFilter)(HWND, DWORD, int, const HWND*) = nullptr;
 
 // 设置面板控件区
 static RECT rSetClose, rZoom, rSize, rAuto, rDone;
 
-// GDI 回退缓冲
+// 抓屏缓冲（源分辨率，1:1 抓下来，再高质量放大绘制）
 static HDC     g_memDC = nullptr;
 static HBITMAP g_memBmp = nullptr;
 static HGDIOBJ g_oldBmp = nullptr;
+static void*   g_memBits = nullptr;
+static int     g_memStride = 0;
 static int     g_memW = 0, g_memH = 0;
+static bool    g_srcOk = false;
 
 static Font* fTitle = nullptr;
 static Font* fBody  = nullptr;
@@ -88,11 +89,12 @@ static int  ChipPx() { return Px(26); }
 // 前置声明
 static void ShowLens(bool show);
 static void OpenSettings();
+static void TrayMenu();
 static void LayoutChip();
 static void ApplyGeometry();
 static void UpdateSource();
 static void SetZoom(double v);
-static void CheckUpdate(bool force);
+static void DoUpdateFlow(bool interactive);
 
 
 // ------------------------------------------------------------------ DPI
@@ -244,22 +246,55 @@ static void TextAt(Graphics& g, const wchar_t* s, Font* f, Color c, REAL x, REAL
     g.DrawString(s, -1, f, box, &fmt, &b);
 }
 
-// ------------------------------------------------------------------ 放大镜
+// ------------------------------------------------------------------ 抓屏放大
 
-static void ApplyScale()
+// 源缓冲按抓取尺寸重建（24bpp，GDI+ 直接当不透明位图用）
+static bool EnsureSrcBuffer(int w, int h)
 {
-    if (!g_magOk || !g_hMag) return;
-    MAGTRANSFORM xf;
-    ZeroMemory(&xf, sizeof(xf));
-    xf.v[0][0] = (float)g_scale;
-    xf.v[1][1] = (float)g_scale;
-    xf.v[2][2] = 1.0f;
-    pMagSetXform(g_hMag, &xf);
+    if (g_memDC && g_memW == w && g_memH == h) return true;
+    if (g_memDC) {
+        if (g_oldBmp) SelectObject(g_memDC, g_oldBmp);
+        DeleteDC(g_memDC);
+        g_memDC = nullptr;
+        g_oldBmp = nullptr;
+    }
+    if (g_memBmp) { DeleteObject(g_memBmp); g_memBmp = nullptr; }
+    g_memBits = nullptr;
+
+    HDC s = GetDC(nullptr);
+    g_memDC = CreateCompatibleDC(s);
+    ReleaseDC(nullptr, s);
+    if (!g_memDC) return false;
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 24;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    g_memBmp = CreateDIBSection(g_memDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!g_memBmp) {
+        DeleteDC(g_memDC);
+        g_memDC = nullptr;
+        return false;
+    }
+    // 平时不让位图挂在 DC 上：GDI+ 从 HBITMAP 建 Bitmap 时要求位图未被选进 DC
+    g_oldBmp = SelectObject(g_memDC, g_memBmp);
+    SelectObject(g_memDC, g_oldBmp);
+
+    g_memBits   = bits;
+    g_memStride = ((w * 3 + 3) / 4) * 4;
+    g_memW = w;
+    g_memH = h;
+    return true;
 }
 
 static void UpdateSource()
 {
-    if (!g_magOk || !g_hMag || !g_visible) return;
+    if (!g_visible || !g_hwnd) return;
 
     RECT hr; GetWindowRect(g_hwnd, &hr);
     int cx = (hr.left + hr.right) / 2;
@@ -278,7 +313,8 @@ static void UpdateSource()
 
     int inner = DiamPx() - RingPx() * 2;
     int sw = (int)std::floor(inner / g_scale + 0.5);
-    if (sw < 8) sw = 8;
+    if (sw < 16) sw = 16;
+    if (sw > inner) sw = inner;
 
     RECT r;
     r.left = cx - sw / 2;
@@ -292,7 +328,16 @@ static void UpdateSource()
     if (r.left < vx) OffsetRect(&r, vx - r.left, 0);
     if (r.top < vy) OffsetRect(&r, 0, vy - r.top);
 
-    pMagSetSource(g_hMag, &r);
+    if (!EnsureSrcBuffer(sw, sw)) { g_srcOk = false; return; }
+
+    HDC s = GetDC(nullptr);
+    if (!s) { g_srcOk = false; return; }
+    HGDIOBJ prev = SelectObject(g_memDC, g_memBmp);
+    BOOL ok = BitBlt(g_memDC, 0, 0, sw, sw, s, r.left, r.top, SRCCOPY | CAPTUREBLT);
+    SelectObject(g_memDC, prev);
+    ReleaseDC(nullptr, s);
+    g_srcOk = ok != FALSE;
+
 }
 
 // 圆圈可以拖到屏幕边缘外，但圆心必须留在屏幕内
@@ -337,8 +382,6 @@ static void LayoutChip()
 static void ApplyGeometry()
 {
     int d = DiamPx();
-    int ring = RingPx();
-    int inner = d - ring * 2;
 
     RECT wr; GetWindowRect(g_hwnd, &wr);
     SetWindowPos(g_hwnd, nullptr, wr.left, wr.top, d, d, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -346,20 +389,6 @@ static void ApplyGeometry()
     HRGN rgn = CreateEllipticRgn(0, 0, d + 1, d + 1);
     if (rgn) SetWindowRgn(g_hwnd, rgn, TRUE);
 
-    if (g_hMag) {
-        SetWindowPos(g_hMag, nullptr, ring, ring, inner, inner, SWP_NOZORDER | SWP_NOACTIVATE);
-        HRGN r2 = CreateEllipticRgn(0, 0, inner + 1, inner + 1);
-        if (r2) SetWindowRgn(g_hMag, r2, TRUE);
-        ApplyScale();
-        // 把自己和关闭按钮从放大内容里排除，避免“镜中镜”
-        if (pMagSetFilter) {
-            HWND ex[2];
-            int n = 0;
-            if (g_hwnd) ex[n++] = g_hwnd;
-            if (g_hChip) ex[n++] = g_hChip;
-            pMagSetFilter(g_hMag, MW_FILTERMODE_EXCLUDE, n, ex);
-        }
-    }
     LayoutChip();
     UpdateSource();
     InvalidateRect(g_hwnd, nullptr, FALSE);
@@ -370,8 +399,8 @@ static void SetZoom(double v)
     if (v < kMinScale) v = kMinScale;
     if (v > kMaxScale) v = kMaxScale;
     g_scale = v;
-    ApplyScale();
     UpdateSource();
+    InvalidateRect(g_hwnd, nullptr, FALSE);
     if (g_hSet) InvalidateRect(g_hSet, nullptr, FALSE);
 }
 
@@ -398,80 +427,45 @@ static void EndDrag()
     if (g_dragging) { g_dragging = false; ReleaseCapture(); }
 }
 
-// 放大镜控件内部也要能拖动 / 右键 / 滚轮
-static LRESULT CALLBACK MagProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam)
-{
-    switch (msg) {
-    case WM_LBUTTONDOWN: BeginDrag(h); return 0;
-    case WM_MOUSEMOVE:   DragMove(); return 0;
-    case WM_LBUTTONUP:   EndDrag(); return 0;
-    case WM_RBUTTONUP:   OpenSettings(); return 0;
-    case WM_MOUSEWHEEL:
-        SetZoom(g_scale + (GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? 0.5 : -0.5));
-        return 0;
-    }
-    return CallWindowProcW(g_oldMagProc, h, msg, wParam, lParam);
-}
-
 static LRESULT CALLBACK LensProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
-    case WM_CREATE: {
-        int d = DiamPx(), ring = RingPx(), inner = d - ring * 2;
-        if (g_magOk) {
-            g_hMag = CreateWindowExW(0, L"Magnifier", L"", WS_CHILD | WS_VISIBLE,
-                                     ring, ring, inner, inner, hwnd, nullptr, g_hinst, nullptr);
-            if (g_hMag) {
-                g_oldMagProc = (WNDPROC)SetWindowLongPtrW(g_hMag, GWLP_WNDPROC, (LONG_PTR)MagProc);
-            }
-        }
-        return 0;
-    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        RECT rc; GetClientRect(hwnd, &rc);
-        {
-            Graphics g(dc);
-            g.SetSmoothingMode(SmoothingModeAntiAlias);
-            g.SetPixelOffsetMode(PixelOffsetModeHalf);
-            if (g_magOk) {
-                LinearGradientBrush br(PointF(0, 0), PointF((REAL)rc.right, (REAL)rc.bottom),
-                                       Color(255, 79, 209, 255), Color(255, 122, 128, 255));
-                g.FillRectangle(&br, 0, 0, rc.right, rc.bottom);
-                Pen edge(Color(170, 8, 10, 16), SF(1.4f));
-                g.DrawEllipse(&edge, SF(0.7f), SF(0.7f),
-                              rc.right - SF(1.4f), rc.bottom - SF(1.4f));
-            } else {
-                // 回退：直接抓屏
-                int w = rc.right, h = rc.bottom;
-                if (!g_memDC || g_memW != w || g_memH != h) {
-                    if (g_memDC) { if (g_oldBmp) SelectObject(g_memDC, g_oldBmp); DeleteDC(g_memDC); g_memDC = nullptr; }
-                    if (g_memBmp) { DeleteObject(g_memBmp); g_memBmp = nullptr; }
-                    HDC s = GetDC(nullptr);
-                    g_memDC = CreateCompatibleDC(s);
-                    ReleaseDC(nullptr, s);
-                    BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
-                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
-                    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
-                    void* bits = nullptr;
-                    g_memBmp = CreateDIBSection(g_memDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-                    g_oldBmp = SelectObject(g_memDC, g_memBmp);
-                    g_memW = w; g_memH = h;
-                }
-                POINT pt; GetCursorPos(&pt);
-                int sw = (int)std::floor(w / g_scale + 0.5);
-                HDC s = GetDC(nullptr);
-                SetStretchBltMode(g_memDC, HALFTONE);
-                SetBrushOrgEx(g_memDC, 0, 0, nullptr);
-                StretchBlt(g_memDC, 0, 0, w, h, s, pt.x - sw / 2, pt.y - sw / 2, sw, sw, SRCCOPY);
-                ReleaseDC(nullptr, s);
-                BitBlt(dc, 0, 0, w, h, g_memDC, 0, 0, SRCCOPY);
-                Pen edge(Color(255, 79, 209, 255), SF(4.0f));
-                g.DrawEllipse(&edge, SF(2.0f), SF(2.0f), w - SF(4.0f), h - SF(4.0f));
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int d = rc.right < rc.bottom ? rc.right : rc.bottom;
+        int ring = RingPx();
+        int inner = d - ring * 2;
+        if (inner < 8) inner = 8;
+
+        Graphics g(dc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+
+        // 外环：整圆渐变，中间会被放大画面盖住
+        LinearGradientBrush br(PointF(0, 0), PointF((REAL)rc.right, (REAL)rc.bottom),
+                               Color(255, 79, 209, 255), Color(255, 122, 128, 255));
+        g.FillEllipse(&br, 0.0f, 0.0f, (REAL)d - 1.0f, (REAL)d - 1.0f);
+
+        // 中间：把抓到的画面高质量放大
+        if (g_srcOk && g_memBits && g_memW > 0) {
+            GraphicsPath clip;
+            clip.AddEllipse(RectF((REAL)ring, (REAL)ring, (REAL)inner, (REAL)inner));
+            g.SetClip(&clip);
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            Bitmap bmp(g_memW, g_memH, g_memStride, PixelFormat24bppRGB, (BYTE*)g_memBits);
+            if (bmp.GetLastStatus() == Ok) {
+                g.DrawImage(&bmp, RectF((REAL)ring, (REAL)ring, (REAL)inner, (REAL)inner),
+                            0.0f, 0.0f, (REAL)g_memW, (REAL)g_memH, UnitPixel);
             }
+            g.ResetClip();
         }
+
+        Pen edge(Color(170, 8, 10, 16), SF(1.4f));
+        g.DrawEllipse(&edge, SF(0.7f), SF(0.7f), d - SF(1.4f), d - SF(1.4f));
+
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -480,7 +474,7 @@ static LRESULT CALLBACK LensProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_TIMER:
         if (wParam == TIMER_SRC && g_visible) {
             UpdateSource();
-            if (!g_magOk) InvalidateRect(hwnd, nullptr, FALSE);
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_MOVE:
@@ -504,6 +498,19 @@ static LRESULT CALLBACK LensProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         SetZoom(g_scale + (d > 0 ? 0.5 : -0.5));
         return 0;
     }
+    case WM_TRAYMSG:
+        // 左键：显示 / 隐藏；右键：菜单（设置、检查更新、退出）
+        switch (LOWORD(lParam)) {
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+            ShowLens(!g_visible);
+            return 0;
+        case WM_RBUTTONUP:
+        case WM_CONTEXTMENU:
+            TrayMenu();
+            return 0;
+        }
+        return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -662,7 +669,7 @@ static void PaintSettings(HDC dc, int w, int h)
            (REAL)(rDone.right - rDone.left), (REAL)(rDone.bottom - rDone.top),
            StringAlignmentCenter);
 
-    TextAt(g, L"v0.9.0 测试版", fSmall, Color(255, 110, 118, 134),
+    TextAt(g, L"v" APP_VERSION L" 测试版", fSmall, Color(255, 110, 118, 134),
            SF(26.0f), (REAL)rDone.top, SF(120.0f), (REAL)(rDone.bottom - rDone.top));
 }
 
@@ -816,12 +823,12 @@ static void TrayMenu()
     switch (cmd) {
     case 1: ShowLens(!g_visible); break;
     case 2: OpenSettings(); break;
-    case 4: CheckUpdate(true); break;
+    case 4: DoUpdateFlow(true); break;
     case 3: DestroyWindow(g_hwnd); break;
     }
 }
 
-// ------------------------------------------------------------------ 自动更新
+// ------------------------------------------------------------------ 启动检查 / 自动更新
 
 static bool JsonStr(const std::string& s, const char* key, std::string& out)
 {
@@ -858,127 +865,410 @@ static std::wstring ExeDir()
     return std::wstring(p);
 }
 
-// 新版 exe 已下载好，等旧进程退出后替换并启动
-static bool ApplyUpdate(const std::wstring& target)
+static bool StartsWithI(const std::wstring& s, const std::wstring& head)
 {
-    for (int i = 0; i < 60; ++i) {
-        if (MoveFileExW(L"ZoomLens_new.exe", target.c_str(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
-            STARTUPINFOW si;
-            PROCESS_INFORMATION pi;
-            ZeroMemory(&si, sizeof(si));
-            si.cb = sizeof(si);
-            ZeroMemory(&pi, sizeof(pi));
-            std::wstring cmd = L"\"" + target + L"\"";
-            if (CreateProcessW(target.c_str(), (LPWSTR)cmd.c_str(), nullptr, nullptr,
-                               FALSE, 0, nullptr, ExeDir().c_str(), &si, &pi)) {
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
-            }
-            return true;
-        }
-        Sleep(400);
-    }
-    return false;
+    if (s.size() < head.size()) return false;
+    return _wcsnicmp(s.c_str(), head.c_str(), head.size()) == 0;
 }
 
-static DWORD WINAPI UpdateThread(LPVOID p)
+// 更新接管：只允许替换同目录下的本程序 exe，其它一律拒绝
+static bool ApplyUpdate(const std::wstring& target)
 {
-    bool force = p != nullptr;
-    bool ok = true;
+    wchar_t self[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return false;
 
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    wcscat(tmp, L"zoomlens_ver.json");
-    DeleteFileW(tmp);
+    wchar_t tfull[MAX_PATH];
+    if (!GetFullPathNameW(target.c_str(), MAX_PATH, tfull, nullptr)) return false;
 
-    if (URLDownloadToFileW(nullptr, VER_JSON_URL, tmp, 0, nullptr) != S_OK) ok = false;
+    std::wstring selfPath(self), targetPath(tfull);
+    std::wstring selfDir  = selfPath.substr(0, selfPath.find_last_of(L"\\/") + 1);
+    std::wstring targetDir = targetPath.substr(0, targetPath.find_last_of(L"\\/") + 1);
+    if (_wcsicmp(selfDir.c_str(), targetDir.c_str()) != 0) return false;
+    if (_wcsicmp(tfull, self) == 0) return false;
 
-    std::string json;
-    if (ok) {
-        FILE* f = _wfopen(tmp, L"rb");
-        if (f) {
-            char buf[2048];
-            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-            buf[n] = 0;
-            json = buf;
-            fclose(f);
-        } else ok = false;
-        DeleteFileW(tmp);
+    std::wstring name = targetPath.substr(targetPath.find_last_of(L"\\/") + 1);
+    if (!(StartsWithI(name, L"ZoomLens") || StartsWithI(name, L"文字放大镜"))) return false;
+
+    bool moved = false;
+    for (int i = 0; i < 75 && !moved; ++i) {
+        moved = MoveFileExW(self, tfull, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != 0;
+        if (!moved) Sleep(400);
     }
+    if (!moved) return false;
 
-    std::string ver;
-    if (ok && !JsonStr(json, "version", ver)) ok = false;
-
-    std::wstring wver;
-    if (ok) {
-        wchar_t wb[64];
-        MultiByteToWideChar(CP_UTF8, 0, ver.c_str(), -1, wb, 64);
-        wver = wb;
-    }
-
-    if (!ok) {
-        if (force) MessageBoxW(nullptr, L"检查更新失败，请检查网络后再试。",
-                               APP_TITLE, MB_OK | MB_ICONWARNING | MB_TOPMOST);
-        return 0;
-    }
-
-    if (VerNum(wver) <= VerNum(APP_VERSION)) {
-        if (force) MessageBoxW(nullptr, L"当前已是最新版本。", APP_TITLE,
-                               MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-        return 0;
-    }
-
-    wchar_t msg[512];
-    swprintf(msg, 512, L"发现新版本 v%s（当前 v%s）\n\n现在下载并更新吗？",
-             wver.c_str(), APP_VERSION);
-    if (MessageBoxW(nullptr, msg, L"文字放大镜 更新",
-                    MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST) != IDYES)
-        return 0;
-
-    std::wstring dir = ExeDir();
-    std::wstring newexe = dir + L"ZoomLens_new.exe";
-    DeleteFileW(newexe.c_str());
-    if (URLDownloadToFileW(nullptr, VER_EXE_URL, newexe.c_str(), 0, nullptr) != S_OK) {
-        DeleteFileW(newexe.c_str());
-        MessageBoxW(nullptr, L"下载失败，请稍后再试。", APP_TITLE,
-                    MB_OK | MB_ICONWARNING | MB_TOPMOST);
-        return 0;
-    }
-
-    // 启动新版本接管替换，然后退出自己
-    std::wstring target;
-    wchar_t cur[MAX_PATH];
-    GetModuleFileNameW(nullptr, cur, MAX_PATH);
-    target = cur;
-
-    std::wstring cmdline = L"\"" + newexe + L"\" --apply \"" + target + L"\"";
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     ZeroMemory(&pi, sizeof(pi));
-    if (!CreateProcessW(newexe.c_str(), (LPWSTR)cmdline.c_str(), nullptr, nullptr,
-                        FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
-        MessageBoxW(nullptr, L"更新失败，请手动下载新版。", APP_TITLE,
-                    MB_OK | MB_ICONWARNING | MB_TOPMOST);
+    std::wstring cmd = L"\"" + targetPath + L"\"";
+    if (CreateProcessW(tfull, (LPWSTR)cmd.c_str(), nullptr, nullptr, FALSE, 0, nullptr,
+                       selfDir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ 启动面板
+
+#define WM_UPD_REFRESH (WM_APP + 20)
+#define TIMER_MARQUEE  9
+
+static HWND             g_splash = nullptr;
+static CRITICAL_SECTION g_updCs;
+static bool             g_updCsInit = false;
+static wchar_t          g_updText[192] = L"正在检查更新…";
+static int              g_updProg = -1;
+static int              g_marquee = 0;
+static HANDLE           g_updDone = nullptr;
+static volatile LONG    g_updAbort = 0;
+static volatile LONG    g_updApplied = 0;
+static volatile LONG    g_updErr = 0;
+static bool             g_updBusy = false;
+
+static void UpdText(const wchar_t* s)
+{
+    if (g_updCsInit) EnterCriticalSection(&g_updCs);
+    wcsncpy(g_updText, s, 191);
+    g_updText[191] = 0;
+    if (g_updCsInit) LeaveCriticalSection(&g_updCs);
+    if (g_splash) InvalidateRect(g_splash, nullptr, FALSE);
+}
+
+static void UpdProg(int v)
+{
+    if (g_updCsInit) EnterCriticalSection(&g_updCs);
+    g_updProg = v;
+    if (g_updCsInit) LeaveCriticalSection(&g_updCs);
+    if (g_splash) InvalidateRect(g_splash, nullptr, FALSE);
+}
+
+static void PaintSplash(HDC dc, int w, int h)
+{
+    Graphics g(dc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+    FillRound(g, RectF(0, 0, (REAL)w, (REAL)h), SF(15.0f), Color(255, 18, 20, 26));
+    StrokeRound(g, RectF(0.7f, 0.7f, (REAL)w - 1.4f, (REAL)h - 1.4f), SF(15.0f),
+                Color(255, 40, 45, 56), SF(1.2f));
+
+    REAL cx = SF(48.0f), cy = (REAL)h / 2.0f - SF(12.0f), r = SF(16.0f);
+    Pen ring(Color(255, 79, 209, 255), SF(2.6f));
+    g.DrawEllipse(&ring, cx - r, cy - r, r * 2, r * 2);
+    Pen handle(Color(255, 79, 209, 255), SF(2.6f));
+    g.DrawLine(&handle, cx + r * 0.70f, cy + r * 0.70f, cx + r * 1.55f, cy + r * 1.55f);
+
+    TextAt(g, APP_TITLE, fTitle, Color(255, 240, 244, 250),
+           SF(80.0f), SF(24.0f), SF(240.0f), SF(28.0f));
+    TextAt(g, L"v" APP_VERSION, fSmall, Color(255, 120, 128, 145),
+           (REAL)w - SF(140.0f), SF(24.0f), SF(116.0f), SF(28.0f), StringAlignmentFar);
+
+    wchar_t txt[192];
+    int prog;
+    if (g_updCsInit) EnterCriticalSection(&g_updCs);
+    wcscpy(txt, g_updText);
+    prog = g_updProg;
+    if (g_updCsInit) LeaveCriticalSection(&g_updCs);
+
+    TextAt(g, txt, fBody, Color(255, 176, 186, 202),
+           SF(80.0f), SF(62.0f), (REAL)w - SF(112.0f), SF(26.0f));
+
+    REAL bx = SF(80.0f), bw = (REAL)w - SF(160.0f);
+    REAL by = (REAL)h - SF(36.0f), bh = SF(4.0f);
+    FillRound(g, RectF(bx, by, bw, bh), bh / 2, Color(255, 34, 38, 48));
+
+    GraphicsPath clip;
+    AddRound(clip, RectF(bx, by, bw, bh), bh / 2);
+    g.SetClip(&clip);
+    if (prog < 0) {
+        REAL seg = bw * 0.30f;
+        REAL span = bw + seg;
+        REAL x = bx - seg + fmod((REAL)g_marquee * SF(10.0f), span);
+        FillRound(g, RectF(x, by, seg, bh), bh / 2, Color(255, 79, 209, 255));
+    } else {
+        REAL p = (REAL)prog / 100.0f;
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        FillRound(g, RectF(bx, by, bw * p, bh), bh / 2, Color(255, 79, 209, 255));
+    }
+    g.ResetClip();
+}
+
+static LRESULT CALLBACK SplashProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_TIMER:
+        if (wp == TIMER_MARQUEE) { ++g_marquee; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+    case WM_UPD_REFRESH:
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (rc.right > 0 && rc.bottom > 0) {
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            PaintSplash(mem, rc.right, rc.bottom);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        EndPaint(h, &ps);
         return 0;
     }
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
 
-    PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+static bool CreateSplashWindow()
+{
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = SplashProc;
+    wc.hInstance = g_hinst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"LensSplashWnd";
+    RegisterClassExW(&wc);
+
+    int w = Px(430), h = Px(146);
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    g_splash = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"LensSplashWnd", APP_TITLE,
+                               WS_POPUP, (sw - w) / 2, (sh - h) / 2, w, h,
+                               nullptr, nullptr, g_hinst, nullptr);
+    if (!g_splash) return false;
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, Px(16), Px(16));
+    SetWindowRgn(g_splash, rgn, TRUE);
+    ShowWindow(g_splash, SW_SHOWNOACTIVATE);
+    UpdateWindow(g_splash);
+    SetTimer(g_splash, TIMER_MARQUEE, 40, nullptr);
+    return true;
+}
+
+static DWORD WINAPI UpdateWorker(LPVOID)
+{
+    UpdProg(-1);
+    UpdText(L"正在检查更新…");
+
+    std::wstring dir = ExeDir();
+    std::wstring jsonPath = dir + L"version.check.json";
+    DeleteFileW(jsonPath.c_str());
+
+    HRESULT hr = URLDownloadToFileW(nullptr, VER_JSON_URL, jsonPath.c_str(), 0, nullptr);
+
+    std::string json;
+    if (hr == S_OK) {
+        FILE* f = _wfopen(jsonPath.c_str(), L"rb");
+        if (f) {
+            char buf[4096];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            buf[n] = 0;
+            json = buf;
+            fclose(f);
+        }
+    }
+    DeleteFileW(jsonPath.c_str());
+
+    std::string sver, shash;
+    if (hr != S_OK || json.empty() || !JsonStr(json, "version", sver)) {
+        InterlockedExchange(&g_updErr, 1);
+        UpdText(L"检查更新失败，继续启动");
+        Sleep(400);
+        if (g_updDone) SetEvent(g_updDone);
+        return 0;
+    }
+
+    wchar_t wver[64] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, sver.c_str(), -1, wver, 64);
+
+    if (VerNum(wver) <= VerNum(APP_VERSION)) {
+        UpdProg(100);
+        wchar_t t[96];
+        swprintf(t, 96, L"已是最新版本  v%s", APP_VERSION);
+        UpdText(t);
+        Sleep(360);
+        if (g_updDone) SetEvent(g_updDone);
+        return 0;
+    }
+
+    // 清单里没有哈希就不更新：宁可放过，不装来源不明的 exe
+    if (!JsonStr(json, "sha256", shash) || shash.size() != 64) {
+        InterlockedExchange(&g_updErr, 2);
+        UpdText(L"更新清单缺少校验值");
+        Sleep(400);
+        if (g_updDone) SetEvent(g_updDone);
+        return 0;
+    }
+    wchar_t whash[80] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, shash.c_str(), -1, whash, 80);
+
+    std::wstring newexe = dir + L"ZoomLens_new.exe";
+    bool good = false;
+
+    for (int attempt = 1; attempt <= 2 && !good; ++attempt) {
+        if (InterlockedCompareExchange(&g_updAbort, 0, 0)) {
+            if (g_updDone) SetEvent(g_updDone);
+            return 0;
+        }
+        DeleteFileW(newexe.c_str());
+
+        wchar_t t[128];
+        swprintf(t, 128, L"正在下载 v%s", wver);
+        UpdText(t);
+        UpdProg(-1);
+
+        if (URLDownloadToFileW(nullptr, VER_EXE_URL, newexe.c_str(), 0, nullptr) != S_OK) {
+            DeleteFileW(newexe.c_str());
+            InterlockedExchange(&g_updErr, 4);
+            continue;
+        }
+
+        UpdText(L"正在校验安装包…");
+        wchar_t got[65] = L"";
+        if (!zl_sha::FileHex(newexe.c_str(), got)) {
+            DeleteFileW(newexe.c_str());
+            InterlockedExchange(&g_updErr, 2);
+            continue;
+        }
+        if (_wcsicmp(got, whash) != 0) {
+            DeleteFileW(newexe.c_str());
+            InterlockedExchange(&g_updErr, 2);
+            continue;
+        }
+        good = true;
+    }
+
+    if (!good) {
+        UpdText(L"更新失败");
+        Sleep(400);
+        if (g_updDone) SetEvent(g_updDone);
+        return 0;
+    }
+
+    if (InterlockedCompareExchange(&g_updAbort, 0, 0)) {
+        DeleteFileW(newexe.c_str());
+        if (g_updDone) SetEvent(g_updDone);
+        return 0;
+    }
+
+    UpdProg(100);
+    UpdText(L"正在应用更新…");
+
+    wchar_t cur[MAX_PATH];
+    GetModuleFileNameW(nullptr, cur, MAX_PATH);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring cmd = L"\"" + newexe + L"\" --apply \"" + std::wstring(cur) + L"\"";
+    if (CreateProcessW(newexe.c_str(), (LPWSTR)cmd.c_str(), nullptr, nullptr, FALSE, 0,
+                       nullptr, dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        InterlockedExchange(&g_updApplied, 1);
+    } else {
+        InterlockedExchange(&g_updErr, 3);
+        DeleteFileW(newexe.c_str());
+    }
+    Sleep(120);
+    if (g_updDone) SetEvent(g_updDone);
     return 0;
 }
 
-static void CheckUpdate(bool force)
+static void DoUpdateFlow(bool interactive)
 {
-    static bool busy = false;
-    if (busy) return;
-    busy = true;
-    HANDLE h = CreateThread(nullptr, 0, UpdateThread, force ? (LPVOID)1 : nullptr, 0, nullptr);
-    if (h) CloseHandle(h);
-    busy = false;
+    if (g_updBusy) return;
+    g_updBusy = true;
+    InterlockedExchange(&g_updAbort, 0);
+    InterlockedExchange(&g_updApplied, 0);
+    InterlockedExchange(&g_updErr, 0);
+    UpdProg(-1);
+    UpdText(L"正在检查更新…");
+
+    if (!CreateSplashWindow()) { g_updBusy = false; return; }
+
+    g_updDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE th = CreateThread(nullptr, 0, UpdateWorker, nullptr, 0, nullptr);
+
+    DWORD start = GetTickCount();
+    DWORD limit = interactive ? 180000u : 15000u;
+    bool finished = false;
+    for (;;) {
+        if (g_updDone && WaitForSingleObject(g_updDone, 25) != WAIT_TIMEOUT) { finished = true; break; }
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (GetTickCount() - start > limit) {
+            InterlockedExchange(&g_updAbort, 1);
+            break;
+        }
+    }
+
+    // 线程还在跑的时候不能关事件句柄，否则它可能 SetEvent 到一个被回收的句柄上
+    if (finished && g_updDone) { CloseHandle(g_updDone); g_updDone = nullptr; }
+    if (th) CloseHandle(th);
+    if (g_splash) {
+        KillTimer(g_splash, TIMER_MARQUEE);
+        DestroyWindow(g_splash);
+        g_splash = nullptr;
+    }
+
+    int err = (int)InterlockedCompareExchange(&g_updErr, 0, 0);
+    bool applied = InterlockedCompareExchange(&g_updApplied, 0, 0) != 0;
+    g_updBusy = false;
+
+    if (applied) {
+        if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+
+    // 启动时只在“确实有新版但装不上”这种情况打扰用户
+    if (!interactive && err != 2 && err != 3) return;
+
+    switch (err) {
+    case 0:
+        MessageBoxW(g_hwnd, L"当前已是最新版本。", APP_TITLE,
+                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        break;
+    case 1:
+        MessageBoxW(g_hwnd,
+            L"检查更新失败，连不上更新服务器。\n\n"
+            L"请确认网络正常后，在托盘菜单「检查更新」里重试。",
+            L"文字放大镜 · 更新", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        break;
+    case 2:
+        MessageBoxW(g_hwnd,
+            L"安装包两次校验都没有通过。\n\n"
+            L"为了不装上一个被改过或下载损坏的文件，已经把它删掉了，当前版本继续正常使用。\n\n"
+            L"稍后可以在托盘菜单「检查更新」里再试一次，或者到 GitHub Releases 手动下载。",
+            L"文字放大镜 · 更新失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        break;
+    case 4:
+        MessageBoxW(g_hwnd,
+            L"更新包没有下载完整，可能是网络中途断了。\n\n"
+            L"残缺文件已删除，当前版本照常使用，稍后可以在托盘菜单「检查更新」里重试。",
+            L"文字放大镜 · 更新失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        break;
+    case 3:
+        MessageBoxW(g_hwnd,
+            L"新版本已经下载并通过校验，但没能替换正在运行的程序文件。\n\n"
+            L"请先退出文字放大镜再重新打开，更新会在下次启动时自动完成。",
+            L"文字放大镜 · 更新失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        break;
+    }
 }
 
 // ------------------------------------------------------------------ 入口
@@ -986,6 +1276,14 @@ static void CheckUpdate(bool force)
 int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 {
     g_hinst = hInst;
+
+    // 安全加固：DLL 只从程序目录和 System32 找，挡掉当前目录 / PATH 劫持
+    {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        typedef BOOL (WINAPI *PFN_SDD)(DWORD);
+        PFN_SDD p = (PFN_SDD)GetProcAddress(k, "SetDefaultDllDirectories");
+        if (p) p(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
 
     // 更新接管：等旧版本退出后替换文件并重启
     int argc = 0;
@@ -1008,15 +1306,25 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     if (GdiplusStartup(&g_gdip, &gsi, nullptr) != Ok) return 1;
     CreateFonts();
 
-    HMODULE mag = LoadLibraryW(L"Magnification.dll");
-    if (mag) {
-        pMagInit      = (BOOL (WINAPI*)())GetProcAddress(mag, "MagInitialize");
-        pMagUninit    = (BOOL (WINAPI*)())GetProcAddress(mag, "MagUninitialize");
-        pMagSetSource = (BOOL (WINAPI*)(HWND, const RECT*))GetProcAddress(mag, "MagSetWindowSource");
-        pMagSetXform  = (BOOL (WINAPI*)(HWND, const MAGTRANSFORM*))GetProcAddress(mag, "MagSetWindowTransform");
-        pMagSetFilter = (BOOL (WINAPI*)(HWND, DWORD, int, const HWND*))GetProcAddress(mag, "MagSetWindowFilterList");
-        if (pMagInit && pMagInit()) g_magOk = true;
+    InitializeCriticalSection(&g_updCs);
+    g_updCsInit = true;
+
+    // 启动前先查更新：查完（或超时）才真正显示放大镜
+    DoUpdateFlow(false);
+    if (InterlockedCompareExchange(&g_updApplied, 0, 0)) {
+        delete fTitle; delete fBody; delete fSmall; delete fZoomBig;
+        GdiplusShutdown(g_gdip);
+        if (mu) CloseHandle(mu);
+        return 0;
     }
+
+    // 让抓屏时看不见圆圈自己，否则会“镜中镜”；用截图工具截屏时圆圈也不会出现
+    int argc0 = 0;
+    LPWSTR* argv0 = CommandLineToArgvW(GetCommandLineW(), &argc0);
+    bool excludeFromCapture = true;
+    for (int i = 1; argv0 && i < argc0; ++i)
+        if (_wcsicmp(argv0[i], L"--nocapture") == 0) excludeFromCapture = false;
+    if (argv0) LocalFree(argv0);
 
     WNDCLASSEXW wc; ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
@@ -1056,6 +1364,11 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                              d, d, nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
 
+    if (excludeFromCapture) {
+        // WDA_EXCLUDEFROMCAPTURE：本窗口不进入屏幕抓取结果，抓到的就是圆圈下面的画面
+        SetWindowDisplayAffinity(g_hwnd, 0x00000011);
+    }
+
     g_hChip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                               L"LensChipWnd", L"", WS_POPUP, 0, 0, ChipPx(), ChipPx(),
                               g_hwnd, nullptr, hInst, nullptr);
@@ -1067,17 +1380,14 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     ShowWindow(g_hChip, SW_SHOWNOACTIVATE);
     LayoutChip();
     UpdateSource();
-    SetTimer(g_hwnd, TIMER_SRC, 400, nullptr);
+    SetTimer(g_hwnd, TIMER_SRC, 70, nullptr);
 
     RegisterHotKey(g_hwnd, HOT_SHOW, MOD_CONTROL | MOD_ALT, 'M');
-
     RegisterHotKey(g_hwnd, HOT_IN, MOD_CONTROL | MOD_ALT, VK_OEM_PLUS);
     RegisterHotKey(g_hwnd, HOT_OUT, MOD_CONTROL | MOD_ALT, VK_OEM_MINUS);
     RegisterHotKey(g_hwnd, HOT_QUIT, MOD_CONTROL | MOD_ALT, 'Q');
 
     AddTray();
-
-    CheckUpdate(false);
 
     if (wcsstr(GetCommandLineW(), L"--settings")) OpenSettings();
 
@@ -1086,7 +1396,6 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
         if (msg.message == WM_HOTKEY) {
             switch (msg.wParam) {
             case HOT_SHOW:   ShowLens(!g_visible); continue;
-
             case HOT_IN:     SetZoom(g_scale + 0.5); continue;
             case HOT_OUT:    SetZoom(g_scale - 0.5); continue;
             case HOT_QUIT:   DestroyWindow(g_hwnd); continue;
@@ -1099,7 +1408,8 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     SaveCfg();
     KillTimer(g_hwnd, TIMER_SRC);
     RemoveTray();
-    if (g_magOk && pMagUninit) pMagUninit();
+    if (g_memDC) { if (g_oldBmp) SelectObject(g_memDC, g_oldBmp); DeleteDC(g_memDC); g_memDC = nullptr; }
+    if (g_memBmp) { DeleteObject(g_memBmp); g_memBmp = nullptr; }
     delete fTitle; delete fBody; delete fSmall; delete fZoomBig;
     GdiplusShutdown(g_gdip);
     if (mu) CloseHandle(mu);
