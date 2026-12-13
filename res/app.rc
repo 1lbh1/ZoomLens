@@ -1,0 +1,27 @@
+#include <windows.h>
+1 ICON "icon.ico"
+1 VERSIONINFO
+FILEVERSION 0,9,0,0
+PRODUCTVERSION 0,9,0,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404B0"
+    BEGIN
+      VALUE "CompanyName", "1lbh1"
+      VALUE "FileDescription", "文字放大镜 - 极简圆圈放大工具"
+      VALUE "FileVersion", "0.9.0.0"
+      VALUE "InternalName", "ZoomLens"
+      VALUE "OriginalFilename", "ZoomLens.exe"
+      VALUE "ProductName", "文字放大镜"
+      VALUE "ProductVersion", "0.9.0.0"
+      VALUE "LegalCopyright", "MIT License"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END
