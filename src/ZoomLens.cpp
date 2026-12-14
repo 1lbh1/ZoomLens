@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <string>
 #include "sha256.h"
+#include "guard_common.h"
 
 #ifndef LOAD_LIBRARY_SEARCH_APPLICATION_DIR
 #define LOAD_LIBRARY_SEARCH_APPLICATION_DIR 0x00000200
@@ -31,7 +32,7 @@
 using namespace Gdiplus;
 
 #define APP_TITLE     L"文字放大镜"
-#define APP_VERSION   L"1.0.0"
+#define APP_VERSION   L"1.1.0"
 #define VER_JSON_URL  L"https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define VER_EXE_URL   L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.exe"
 #define WM_TRAYMSG    (WM_APP + 1)
@@ -180,7 +181,8 @@ static bool AutoStartOn()
         return false;
     wchar_t buf[MAX_PATH * 2];
     DWORD cb = sizeof(buf), type = 0;
-    bool on = RegQueryValueExW(k, APP_TITLE, nullptr, &type, (BYTE*)buf, &cb) == ERROR_SUCCESS;
+    bool on = RegQueryValueExW(k, L"文字放大镜完整性校验", nullptr, &type, (BYTE*)buf, &cb) == ERROR_SUCCESS;
+    if (!on) on = RegQueryValueExW(k, APP_TITLE, nullptr, &type, (BYTE*)buf, &cb) == ERROR_SUCCESS;
     RegCloseKey(k);
     return on;
 }
@@ -192,13 +194,21 @@ static void SetAutoStart(bool on)
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS)
         return;
     if (on) {
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        // 开机启动的应该是完整性校验程序，校验通过后它再拉起放大镜
+        wchar_t guard[MAX_PATH];
+        GetModuleFileNameW(nullptr, guard, MAX_PATH);
+        wchar_t* p = wcsrchr(guard, L'\\');
+        if (p) *(p + 1) = 0;
+        wcscat_s(guard, L"完整性校验.exe");
+        if (GetFileAttributesW(guard) == INVALID_FILE_ATTRIBUTES) {
+            GetModuleFileNameW(nullptr, guard, MAX_PATH);
+        }
         wchar_t val[MAX_PATH + 8];
-        swprintf(val, MAX_PATH + 8, L"\"%s\"", path);
-        RegSetValueExW(k, APP_TITLE, 0, REG_SZ, (const BYTE*)val,
+        swprintf(val, MAX_PATH + 8, L"\"%s\"", guard);
+        RegSetValueExW(k, L"文字放大镜完整性校验", 0, REG_SZ, (const BYTE*)val,
                        (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
     } else {
+        RegDeleteValueW(k, L"文字放大镜完整性校验");
         RegDeleteValueW(k, APP_TITLE);
     }
     RegCloseKey(k);
@@ -690,7 +700,7 @@ static void OpenSettings()
     }
     int w = SetW(), h = SetH();
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    g_hSet = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"LensSettingsWnd", L"",
+    g_hSet = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_COMPOSITED, L"LensSettingsWnd", L"",
                              WS_POPUP, (wa.left + wa.right - w) / 2,
                              (wa.top + wa.bottom - h) / 2, w, h,
                              g_hwnd, nullptr, g_hinst, nullptr);
@@ -863,6 +873,73 @@ static std::wstring ExeDir()
     wchar_t* s = wcsrchr(p, L'\\');
     if (s) *(s + 1) = 0;
     return std::wstring(p);
+}
+
+// ------------------------------------------------------------------ 完整性校验闸门
+
+// 启动前必须确认：校验程序活着，并且它写下的两个 bit 里「完整性通过」这一位是 1
+static bool GuardGate()
+{
+    std::wstring dir = ExeDir();
+    std::wstring guardExe = dir + L"完整性校验.exe";
+    bool hasGuardFile = GetFileAttributesW(guardExe.c_str()) != INVALID_FILE_ATTRIBUTES;
+
+    DWORD bits = 0, pid = 0;
+    bool alive = ZlgReadShm(&bits, &pid) && ZlgProcAlive(pid);
+
+    if (!alive) {
+        // 没在进程列表里：问一下要不要重启校验程序
+        int r = MessageBoxW(nullptr,
+            L"文件完整性校验程序没有启动成功（进程列表里找不到它）。\n\n"
+            L"是否重新启动完整性校验程序？",
+            L"文字放大镜 · 完整性校验", MB_YESNO | MB_ICONWARNING | MB_TOPMOST);
+        if (r == IDYES && hasGuardFile) {
+            STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+            PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+            std::wstring cmd = L"\"" + guardExe + L"\"";
+            if (CreateProcessW(guardExe.c_str(), (LPWSTR)cmd.c_str(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            for (int i = 0; i < 60; ++i) {     // 最多等 6 秒
+                Sleep(100);
+                if (ZlgReadShm(&bits, &pid) && ZlgProcAlive(pid)) { alive = true; break; }
+            }
+        } else if (r != IDYES) {
+            MessageBoxW(nullptr,
+                L"文件完整性校验未通过。\n\n程序将退出，不会带着不确定的文件继续运行。",
+                L"文字放大镜 · 已退出", MB_OK | MB_ICONERROR | MB_TOPMOST);
+            return false;
+        }
+    }
+
+    if (!alive) {
+        MessageBoxW(nullptr,
+            L"文件完整性校验程序启动失败，内存里读不到校验结果。\n\n"
+            L"可以手动运行目录里的「完整性校验.exe」，或者用「自动修复.exe」重新下载一份。\n"
+            L"程序现在会退出。",
+            L"文字放大镜 · 校验失败", MB_OK | MB_ICONERROR | MB_TOPMOST);
+        return false;
+    }
+
+    if ((bits & ZLG_BIT_OK) == 0) {
+        int r = MessageBoxW(nullptr,
+            L"文件完整性校验未通过：目录里有文件被改动、损坏或者缺失。\n\n"
+            L"是否启动「自动修复」重新下载一份完整程序？",
+            L"文字放大镜 · 校验失败", MB_YESNO | MB_ICONERROR | MB_TOPMOST);
+        if (r == IDYES) {
+            std::wstring rep = dir + L"自动修复.exe";
+            if (GetFileAttributesW(rep.c_str()) != INVALID_FILE_ATTRIBUTES)
+                ShellExecuteW(nullptr, L"open", rep.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
+            else
+                MessageBoxW(nullptr,
+                    L"目录里没有找到「自动修复.exe」。请到 GitHub Releases 重新下载完整压缩包。",
+                    L"文字放大镜 · 校验失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        }
+        return false;
+    }
+    return true;
 }
 
 static bool StartsWithI(const std::wstring& s, const std::wstring& head)
@@ -1042,7 +1119,7 @@ static bool CreateSplashWindow()
 
     int w = Px(430), h = Px(146);
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    g_splash = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"LensSplashWnd", APP_TITLE,
+    g_splash = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_COMPOSITED, L"LensSplashWnd", APP_TITLE,
                                WS_POPUP, (sw - w) / 2, (sh - h) / 2, w, h,
                                nullptr, nullptr, g_hinst, nullptr);
     if (!g_splash) return false;
@@ -1296,6 +1373,9 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     }
     if (argv) LocalFree(argv);
 
+    // 先过完整性校验闸门：校验程序没起来 / bit0 不是 1，就不启动
+    if (!GuardGate()) return 0;
+
     HANDLE mu = CreateMutexW(nullptr, TRUE, L"WenZiFangDaJing_SingleInstance");
     if (mu && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
@@ -1369,7 +1449,7 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
         SetWindowDisplayAffinity(g_hwnd, 0x00000011);
     }
 
-    g_hChip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+    g_hChip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_COMPOSITED,
                               L"LensChipWnd", L"", WS_POPUP, 0, 0, ChipPx(), ChipPx(),
                               g_hwnd, nullptr, hInst, nullptr);
 

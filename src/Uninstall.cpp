@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <oaidl.h>
 #include <gdiplus.h>
 #include <string>
@@ -161,14 +162,17 @@ static void DoUninstall()
     if (g_busy) return;
     g_busy = true;
 
-    // 1. 清开机自启动
+    // 1. 清开机自启动 + 卸载登记
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
             0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
         RegDeleteValueW(k, APP_TITLE);
+        RegDeleteValueW(k, L"文字放大镜完整性校验");
         RegCloseKey(k);
     }
+    RegDeleteKeyW(HKEY_CURRENT_USER,
+                  L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ZoomLens");
 
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -220,7 +224,8 @@ static int RunRemove(const std::wstring& dir)
     static const wchar_t* names[] = {
         L"文字放大镜.exe", L"ZoomLens.exe", L"ZoomLens_new.exe", L"ZoomLens.ini",
         L"version.check.json", L"libgcc_s_seh-1.dll", L"libstdc++-6.dll",
-        L"libwinpthread-1.dll", L"卸载程序.exe", L"Uninstall.exe"
+        L"libwinpthread-1.dll", L"卸载程序.exe", L"Uninstall.exe",
+        L"完整性校验.exe", L"自动修复.exe", L"guard.manifest", L"安装程序.exe"
     };
 
     int failed = 0;
@@ -278,6 +283,28 @@ static BOOL CALLBACK FindAppProc(HWND h, LPARAM)
 static bool KillApp(const std::wstring&)
 {
     EnumWindows(FindAppProc, 0);
+
+    // 再把主程序和完整性校验进程直接结束，否则文件删不掉
+    auto killByName = [](const wchar_t* name) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+        PROCESSENTRY32W pe; ZeroMemory(&pe, sizeof(pe));
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, name) == 0) {
+                    DWORD pid = pe.th32ProcessID;
+                    if (pid == GetCurrentProcessId()) continue;
+                    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                    if (h) { TerminateProcess(h, 0); CloseHandle(h); }
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    };
+    killByName(L"文字放大镜.exe");
+    killByName(L"完整性校验.exe");
+    killByName(L"Guard.exe");
     return true;
 }
 
