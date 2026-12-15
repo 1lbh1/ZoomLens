@@ -32,12 +32,14 @@
 using namespace Gdiplus;
 
 #define APP_TITLE     L"文字放大镜"
-#define APP_VERSION   L"1.1.3"
+#define APP_VERSION   L"1.1.4"
 #define VER_JSON_URL  L"https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define VER_EXE_URL   L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.exe"
 // 整包更新：主程序 + 完整性校验 + 自动修复 + 卸载程序 + DLL + guard.manifest 一起换，
 // 只换 exe 会让清单哈希对不上，下次启动就会被完整性闸门拦住（v1.1.0 的 bug）
-#define VER_ZIP_URL   L"https://github.com/1lbh1/ZoomLens/releases/download/v1.1.3/ZoomLens.zip"
+#define VER_ZIP_URL   L"https://gh-proxy.com/https://github.com/1lbh1/ZoomLens/releases/download/v1.1.6/ZoomLens.zip"
+#define VER_JSON_API   L"https://api.github.com/repos/1lbh1/ZoomLens/contents/version.json"
+#define VER_JSON_PROXY L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define VER_JSON_CDN  L"https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@main/version.json"
 #define VER_ZIP_CDN   L"https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@main/update/ZoomLens.zip"
 #define WM_TRAYMSG    (WM_APP + 1)
@@ -867,6 +869,22 @@ static bool JsonStr(const std::string& s, const char* key, std::string& out)
     return true;
 }
 
+static std::string B64Dec(const std::string& in)
+{
+    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int map[256];
+    for (int i = 0; i < 256; ++i) map[i] = -1;
+    for (int i = 0; i < 64; ++i) map[(unsigned char)T[i]] = i;
+    std::string out; int buf = 0, bits = 0;
+    for (size_t i = 0; i < in.size(); ++i) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch == 0x3D) break;
+        int v = map[ch]; if (v < 0) continue;
+        buf = (buf << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back((char)((buf >> bits) & 0xFF)); }
+    }
+    return out;
+}
 static int VerNum(const std::wstring& v)
 {
     int part = 0, n = 0, shift = 10000;
@@ -1242,27 +1260,31 @@ static DWORD WINAPI UpdateWorker(LPVOID)
     DeleteFileW(jsonPath.c_str());
 
     // 国内直连 github/raw 基本不通，先走 jsDelivr CDN，再退回 raw
-    const wchar_t* jsonUrls[2] = { VER_JSON_CDN, VER_JSON_URL };
-    HRESULT hr = E_FAIL;
-    for (int i = 0; i < 2 && hr != S_OK; ++i) {
-        DeleteFileW(jsonPath.c_str());
-        hr = URLDownloadToFileW(nullptr, jsonUrls[i], jsonPath.c_str(), 0, nullptr);
-    }
-
+    const wchar_t* jsonUrls[5] = { VER_JSON_PROXY, VER_JSON_FAST, VER_JSON_CDN, VER_JSON_API, VER_JSON_URL };
+    // 每个地址下载后先看内容里有没有 "version"：403 错误页或缓存旧页都当作失败，继续下一个
     std::string json;
-    if (hr == S_OK) {
+    HRESULT hr = E_FAIL;
+    for (int i = 0; i < 5; ++i) {
+        DeleteFileW(jsonPath.c_str());
+        if (URLDownloadToFileW(nullptr, jsonUrls[i], jsonPath.c_str(), 0, nullptr) != S_OK) continue;
         FILE* f = _wfopen(jsonPath.c_str(), L"rb");
-        if (f) {
-            char buf[4096];
-            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-            buf[n] = 0;
-            json = buf;
-            fclose(f);
+        if (!f) continue;
+        char buf[8192];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = 0;
+        fclose(f);
+        std::string raw(buf);
+        if (raw.find("\"encoding\"") != std::string::npos) {
+            std::string b64;
+            if (JsonStr(raw, "content", b64)) { std::string d = B64Dec(b64); if (!d.empty()) raw = d; }
         }
+        if (raw.find("\"version\"") == std::string::npos) continue;
+        json = raw; hr = S_OK;
+        break;
     }
     DeleteFileW(jsonPath.c_str());
-
-    std::string sver, shash;
+    
+std::string sver, shash;
     if (hr != S_OK || json.empty() || !JsonStr(json, "version", sver)) {
         InterlockedExchange(&g_updErr, 1);
         UpdText(L"检查更新失败，继续启动");
@@ -1304,7 +1326,8 @@ static DWORD WINAPI UpdateWorker(LPVOID)
         std::string szurl;
         if (JsonStr(json, "zip_url", szurl) &&
             (szurl.rfind("https://github.com/1lbh1/ZoomLens/releases/download/", 0) == 0 ||
-             szurl.rfind("https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@", 0) == 0)) {
+             szurl.rfind("https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@", 0) == 0 ||
+             szurl.rfind("https://gh-proxy.com/https://github.com/1lbh1/ZoomLens/releases/download/", 0) == 0)) {
             wchar_t wu[512] = L"";
             MultiByteToWideChar(CP_UTF8, 0, szurl.c_str(), -1, wu, 512);
             zipUrl = wu;
