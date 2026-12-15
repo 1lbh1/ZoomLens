@@ -7,8 +7,10 @@
 #include "guard_common.h"
 #include "ui_mini.h"
 
-#define REPAIR_VERSION L"1.1.3"
-#define ZIP_URL  L"https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@main/update/ZoomLens.zip"
+#define REPAIR_VERSION L"1.1.6"
+#define ZIP_URL  L"https://gh-proxy.com/https://github.com/1lbh1/ZoomLens/releases/download/v1.1.6/ZoomLens.zip"
+#define VER_JSON_API L"https://api.github.com/repos/1lbh1/ZoomLens/contents/version.json"
+#define VER_JSON_PROXY L"https://gh-proxy.com/https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define VER_JSON_CDN L"https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@main/version.json"
 #define VER_JSON_RAW L"https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define WM_REPAIR_DONE (WM_APP + 7)
@@ -66,29 +68,55 @@ static bool CopyDir(const std::wstring& from, const std::wstring& to)
 }
 
 // 下载地址优先用 version.json 里的 zip_url：/releases/latest 对预发布版本不生效
+static std::string B64Dec(const std::string& in)
+{
+    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int map[256];
+    for (int i = 0; i < 256; ++i) map[i] = -1;
+    for (int i = 0; i < 64; ++i) map[(unsigned char)T[i]] = i;
+    std::string out; int buf = 0, bits = 0;
+    for (size_t i = 0; i < in.size(); ++i) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch == 0x3D) break;
+        int v = map[ch]; if (v < 0) continue;
+        buf = (buf << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back((char)((buf >> bits) & 0xFF)); }
+    }
+    return out;
+}
 static std::wstring ResolveZipUrl()
 {
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
     std::wstring jf = std::wstring(temp) + L"zl_ver.json";
     DeleteFileW(jf.c_str());
-    const wchar_t* urls[2] = { VER_JSON_CDN, VER_JSON_RAW };
-    HRESULT hr = E_FAIL;
-    for (int i = 0; i < 2 && hr != S_OK; ++i) {
-        DeleteFileW(jf.c_str());
-        hr = URLDownloadToFileW(nullptr, urls[i], jf.c_str(), 0, nullptr);
-    }
-    if (hr != S_OK) return ZIP_URL;
-
-    HANDLE f = CreateFileW(jf.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) { DeleteFileW(jf.c_str()); return ZIP_URL; }
+    const wchar_t* urls[5] = { VER_JSON_PROXY, VER_JSON_FAST, VER_JSON_CDN, VER_JSON_API, VER_JSON_RAW };
     char buf[8192] = {0};
     DWORD rd = 0;
-    ReadFile(f, buf, sizeof(buf) - 1, &rd, nullptr);
-    CloseHandle(f);
+    for (int i = 0; i < 5; ++i) {
+        DeleteFileW(jf.c_str());
+        if (URLDownloadToFileW(nullptr, urls[i], jf.c_str(), 0, nullptr) != S_OK) continue;
+        HANDLE f = CreateFileW(jf.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE) continue;
+        ZeroMemory(buf, sizeof(buf)); rd = 0;
+        ReadFile(f, buf, sizeof(buf) - 1, &rd, nullptr);
+        CloseHandle(f);
+        if (rd > 0 && (strstr(buf, "zip_url") || strstr(buf, "\"encoding\""))) break;
+        ZeroMemory(buf, sizeof(buf)); rd = 0;
+    }
     DeleteFileW(jf.c_str());
+    if (rd == 0) return ZIP_URL;
 
-    std::string s(buf);
+std::string s(buf);
+    if (s.find("\"encoding\"") != std::string::npos) {
+        const std::string ck = "\"content\":\"";
+        size_t cp = s.find(ck);
+        if (cp != std::string::npos) {
+            cp += ck.size();
+            size_t ce = s.find(0x22, cp);
+            if (ce != std::string::npos) { std::string d = B64Dec(s.substr(cp, ce - cp)); if (!d.empty()) s = d; }
+        }
+    }
     const std::string key = "\"zip_url\":\"";
     size_t i = s.find(key);
     if (i == std::string::npos) return ZIP_URL;
@@ -97,7 +125,8 @@ static std::wstring ResolveZipUrl()
     if (j == std::string::npos) return ZIP_URL;
     std::string url = s.substr(i, j - i);
     if (url.rfind("https://github.com/1lbh1/ZoomLens/releases/download/", 0) != 0 &&
-        url.rfind("https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@", 0) != 0) return ZIP_URL;
+        url.rfind("https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@", 0) != 0 &&
+        url.rfind("https://gh-proxy.com/https://github.com/1lbh1/ZoomLens/releases/download/", 0) != 0) return ZIP_URL;
     wchar_t wu[512] = L"";
     MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, wu, 512);
     return wu;
