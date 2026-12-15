@@ -8,7 +8,7 @@
 #include <cstdarg>
 #include "ui_mini.h"
 
-#define SETUP_VERSION L"1.1.1"
+#define SETUP_VERSION L"1.1.3"
 #define IDR_PAYLOAD   12
 #define WM_STEP_DONE  (WM_APP + 9)
 
