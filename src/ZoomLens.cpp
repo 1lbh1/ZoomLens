@@ -32,9 +32,12 @@
 using namespace Gdiplus;
 
 #define APP_TITLE     L"文字放大镜"
-#define APP_VERSION   L"1.1.0"
+#define APP_VERSION   L"1.1.1"
 #define VER_JSON_URL  L"https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define VER_EXE_URL   L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.exe"
+// 整包更新：主程序 + 完整性校验 + 自动修复 + 卸载程序 + DLL + guard.manifest 一起换，
+// 只换 exe 会让清单哈希对不上，下次启动就会被完整性闸门拦住（v1.1.0 的 bug）
+#define VER_ZIP_URL   L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.zip"
 #define WM_TRAYMSG    (WM_APP + 1)
 #define TIMER_SRC     1
 
@@ -723,9 +726,16 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC dc = BeginPaint(hwnd, &ps);
+        HDC wdc = BeginPaint(hwnd, &ps);
         RECT rc; GetClientRect(hwnd, &rc);
-        PaintSettings(dc, rc.right, rc.bottom);
+        int bw = rc.right > 0 ? rc.right : 1;
+        int bh = rc.bottom > 0 ? rc.bottom : 1;
+        HDC mdc = CreateCompatibleDC(wdc);
+        HBITMAP mbmp = CreateCompatibleBitmap(wdc, bw, bh);
+        HGDIOBJ oldb = SelectObject(mdc, mbmp);
+        PaintSettings(mdc, bw, bh);
+        BitBlt(wdc, 0, 0, bw, bh, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, oldb); DeleteObject(mbmp); DeleteDC(mdc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -987,6 +997,95 @@ static bool ApplyUpdate(const std::wstring& target)
     return true;
 }
 
+// ---------------------------------------------------------------- 整包更新
+
+static void RmDir(const std::wstring& path)
+{
+    std::wstring pat = path + L"*";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.cFileName[0] == L'.' &&
+                (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+            std::wstring p = path + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                RmDir(p + L"\\");
+            } else {
+                SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(p.c_str());
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(path.c_str());
+}
+
+static bool UnzipTo(const std::wstring& zip, const std::wstring& outDir)
+{
+    CreateDirectoryW(outDir.c_str(), nullptr);
+    std::wstring cmd = L"tar.exe -xf \"" + zip + L"\" -C \"" + outDir + L"\"";
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    std::wstring c = cmd;
+    if (!CreateProcessW(nullptr, (LPWSTR)c.c_str(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) return false;
+    WaitForSingleObject(pi.hProcess, 120000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return code == 0 &&
+           GetFileAttributesW((outDir + L"文字放大镜.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// 用解压出来的新版本覆盖安装目录：除了 ini 配置和清单，其余全换，清单最后写
+static bool ApplyUpdatePkg(const std::wstring& targetDirIn)
+{
+    wchar_t self[MAX_PATH] = L"";
+    if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return false;
+    std::wstring selfPath(self);
+    std::wstring selfDir = selfPath.substr(0, selfPath.find_last_of(L"\\/") + 1);
+
+    std::wstring dir = targetDirIn;
+    if (dir.empty()) return false;
+    if (dir[dir.size() - 1] != L'\\') dir += L'\\';
+    if (_wcsicmp(selfDir.c_str(), dir.c_str()) == 0) return false;   // 自己就在目标目录里，别自我覆盖
+
+    DWORD start = GetTickCount();
+    bool ok = false;
+    for (;;) {
+        bool allOk = true;
+        WIN32_FIND_DATAW fd;
+        std::wstring pat = selfDir + L"*";
+        HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (_wcsicmp(fd.cFileName, L"ZoomLens.ini") == 0) continue;
+            if (_wcsicmp(fd.cFileName, L"guard.manifest") == 0) continue;
+            std::wstring s = selfDir + fd.cFileName;
+            std::wstring d = dir + fd.cFileName;
+            if (!CopyFileW(s.c_str(), d.c_str(), FALSE)) allOk = false;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (allOk) { ok = true; break; }
+        if (GetTickCount() - start > 60000) break;   // 最多等旧进程 60 秒退出
+        Sleep(500);
+    }
+    if (!ok) return false;
+
+    CopyFileW((selfDir + L"guard.manifest").c_str(), (dir + L"guard.manifest").c_str(), FALSE);
+
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring exe = dir + L"文字放大镜.exe";
+    std::wstring cmd = L"\"" + exe + L"\"";
+    CreateProcessW(exe.c_str(), (LPWSTR)cmd.c_str(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi);
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    return true;
+}
 // ------------------------------------------------------------------ 启动面板
 
 #define WM_UPD_REFRESH (WM_APP + 20)
@@ -1177,8 +1276,9 @@ static DWORD WINAPI UpdateWorker(LPVOID)
         return 0;
     }
 
-    // 清单里没有哈希就不更新：宁可放过，不装来源不明的 exe
-    if (!JsonStr(json, "sha256", shash) || shash.size() != 64) {
+    std::string szhash;
+    if (!JsonStr(json, "sha256", shash) || shash.size() != 64 ||
+        !JsonStr(json, "zip_sha256", szhash) || szhash.size() != 64) {
         InterlockedExchange(&g_updErr, 2);
         UpdText(L"更新清单缺少校验值");
         Sleep(400);
@@ -1187,8 +1287,11 @@ static DWORD WINAPI UpdateWorker(LPVOID)
     }
     wchar_t whash[80] = L"";
     MultiByteToWideChar(CP_UTF8, 0, shash.c_str(), -1, whash, 80);
+    wchar_t wzhash[80] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, szhash.c_str(), -1, wzhash, 80);
 
-    std::wstring newexe = dir + L"ZoomLens_new.exe";
+    std::wstring zip = dir + L"ZoomLens_new.zip";
+    std::wstring unpack = dir + L"_upd\\";
     bool good = false;
 
     for (int attempt = 1; attempt <= 2 && !good; ++attempt) {
@@ -1196,28 +1299,41 @@ static DWORD WINAPI UpdateWorker(LPVOID)
             if (g_updDone) SetEvent(g_updDone);
             return 0;
         }
-        DeleteFileW(newexe.c_str());
+        DeleteFileW(zip.c_str());
+        RmDir(unpack);
 
         wchar_t t[128];
         swprintf(t, 128, L"正在下载 v%s", wver);
         UpdText(t);
         UpdProg(-1);
 
-        if (URLDownloadToFileW(nullptr, VER_EXE_URL, newexe.c_str(), 0, nullptr) != S_OK) {
-            DeleteFileW(newexe.c_str());
+        if (URLDownloadToFileW(nullptr, VER_ZIP_URL, zip.c_str(), 0, nullptr) != S_OK) {
+            DeleteFileW(zip.c_str());
             InterlockedExchange(&g_updErr, 4);
             continue;
         }
 
-        UpdText(L"正在校验安装包…");
+        UpdText(L"正在校验更新包…");
         wchar_t got[65] = L"";
-        if (!zl_sha::FileHex(newexe.c_str(), got)) {
-            DeleteFileW(newexe.c_str());
+        if (!zl_sha::FileHex(zip.c_str(), got) || _wcsicmp(got, wzhash) != 0) {
+            DeleteFileW(zip.c_str());
             InterlockedExchange(&g_updErr, 2);
             continue;
         }
-        if (_wcsicmp(got, whash) != 0) {
-            DeleteFileW(newexe.c_str());
+
+        if (!UnzipTo(zip, unpack)) {
+            DeleteFileW(zip.c_str());
+            RmDir(unpack);
+            InterlockedExchange(&g_updErr, 5);
+            continue;
+        }
+
+        std::wstring newMain = unpack + L"文字放大镜.exe";
+        wchar_t h2[65] = L"";
+        if (!zl_sha::FileHex(newMain.c_str(), h2) || _wcsicmp(h2, whash) != 0 ||
+            GetFileAttributesW((unpack + L"guard.manifest").c_str()) == INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(zip.c_str());
+            RmDir(unpack);
             InterlockedExchange(&g_updErr, 2);
             continue;
         }
@@ -1232,7 +1348,8 @@ static DWORD WINAPI UpdateWorker(LPVOID)
     }
 
     if (InterlockedCompareExchange(&g_updAbort, 0, 0)) {
-        DeleteFileW(newexe.c_str());
+        DeleteFileW(zip.c_str());
+        RmDir(unpack);
         if (g_updDone) SetEvent(g_updDone);
         return 0;
     }
@@ -1240,29 +1357,26 @@ static DWORD WINAPI UpdateWorker(LPVOID)
     UpdProg(100);
     UpdText(L"正在应用更新…");
 
-    wchar_t cur[MAX_PATH];
-    GetModuleFileNameW(nullptr, cur, MAX_PATH);
-
+    std::wstring newMain = unpack + L"文字放大镜.exe";
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     ZeroMemory(&pi, sizeof(pi));
-    std::wstring cmd = L"\"" + newexe + L"\" --apply \"" + std::wstring(cur) + L"\"";
-    if (CreateProcessW(newexe.c_str(), (LPWSTR)cmd.c_str(), nullptr, nullptr, FALSE, 0,
-                       nullptr, dir.c_str(), &si, &pi)) {
+    std::wstring cmd = L"\"" + newMain + L"\" --apply-pkg \"" + dir + L"\"";
+    if (CreateProcessW(newMain.c_str(), (LPWSTR)cmd.c_str(), nullptr, nullptr, FALSE, 0,
+                       nullptr, unpack.c_str(), &si, &pi)) {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
         InterlockedExchange(&g_updApplied, 1);
     } else {
         InterlockedExchange(&g_updErr, 3);
-        DeleteFileW(newexe.c_str());
+        DeleteFileW(zip.c_str());
     }
     Sleep(120);
     if (g_updDone) SetEvent(g_updDone);
     return 0;
 }
-
 static void DoUpdateFlow(bool interactive)
 {
     if (g_updBusy) return;
@@ -1339,6 +1453,12 @@ static void DoUpdateFlow(bool interactive)
             L"残缺文件已删除，当前版本照常使用，稍后可以在托盘菜单「检查更新」里重试。",
             L"文字放大镜 · 更新失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
         break;
+    case 5:
+         MessageBoxW(g_hwnd,
+             L"更新包解压失败：可能是磁盘满了，或者杀毒软件把压缩包拦了。\n\n"
+             L"已经清掉残缺文件，当前版本照常使用，稍后可以在托盘菜单「检查更新」里重试。",
+             L"文字放大镜 · 更新失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+         break;
     case 3:
         MessageBoxW(g_hwnd,
             L"新版本已经下载并通过校验，但没能替换正在运行的程序文件。\n\n"
@@ -1365,6 +1485,12 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     // 更新接管：等旧版本退出后替换文件并重启
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc >= 3 && _wcsicmp(argv[1], L"--apply-pkg") == 0) {
+         std::wstring target = argv[2];
+         LocalFree(argv);
+         ApplyUpdatePkg(target);
+         return 0;
+     }
     if (argv && argc >= 3 && _wcsicmp(argv[1], L"--apply") == 0) {
         std::wstring target = argv[2];
         LocalFree(argv);
@@ -1438,7 +1564,7 @@ int APIENTRY WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int d = DiamPx();
 
-    g_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+    g_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_COMPOSITED,
                              L"LensHostWnd", APP_TITLE, WS_POPUP,
                              wa.right - d - Px(60), (wa.top + wa.bottom - d) / 2,
                              d, d, nullptr, nullptr, hInst, nullptr);

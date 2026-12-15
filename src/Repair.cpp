@@ -7,7 +7,7 @@
 #include "guard_common.h"
 #include "ui_mini.h"
 
-#define REPAIR_VERSION L"1.1.0"
+#define REPAIR_VERSION L"1.1.1"
 #define ZIP_URL  L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.zip"
 #define WM_REPAIR_DONE (WM_APP + 7)
 
