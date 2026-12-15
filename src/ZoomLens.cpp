@@ -32,12 +32,14 @@
 using namespace Gdiplus;
 
 #define APP_TITLE     L"文字放大镜"
-#define APP_VERSION   L"1.1.1"
+#define APP_VERSION   L"1.1.3"
 #define VER_JSON_URL  L"https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define VER_EXE_URL   L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.exe"
 // 整包更新：主程序 + 完整性校验 + 自动修复 + 卸载程序 + DLL + guard.manifest 一起换，
 // 只换 exe 会让清单哈希对不上，下次启动就会被完整性闸门拦住（v1.1.0 的 bug）
-#define VER_ZIP_URL   L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.zip"
+#define VER_ZIP_URL   L"https://github.com/1lbh1/ZoomLens/releases/download/v1.1.3/ZoomLens.zip"
+#define VER_JSON_CDN  L"https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@main/version.json"
+#define VER_ZIP_CDN   L"https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@main/update/ZoomLens.zip"
 #define WM_TRAYMSG    (WM_APP + 1)
 #define TIMER_SRC     1
 
@@ -1239,7 +1241,13 @@ static DWORD WINAPI UpdateWorker(LPVOID)
     std::wstring jsonPath = dir + L"version.check.json";
     DeleteFileW(jsonPath.c_str());
 
-    HRESULT hr = URLDownloadToFileW(nullptr, VER_JSON_URL, jsonPath.c_str(), 0, nullptr);
+    // 国内直连 github/raw 基本不通，先走 jsDelivr CDN，再退回 raw
+    const wchar_t* jsonUrls[2] = { VER_JSON_CDN, VER_JSON_URL };
+    HRESULT hr = E_FAIL;
+    for (int i = 0; i < 2 && hr != S_OK; ++i) {
+        DeleteFileW(jsonPath.c_str());
+        hr = URLDownloadToFileW(nullptr, jsonUrls[i], jsonPath.c_str(), 0, nullptr);
+    }
 
     std::string json;
     if (hr == S_OK) {
@@ -1290,6 +1298,18 @@ static DWORD WINAPI UpdateWorker(LPVOID)
     wchar_t wzhash[80] = L"";
     MultiByteToWideChar(CP_UTF8, 0, szhash.c_str(), -1, wzhash, 80);
 
+    // 下载地址以清单里的 zip_url 为准（/releases/latest 对预发布版本不生效，不能用）
+    std::wstring zipUrl = VER_ZIP_URL;
+    {
+        std::string szurl;
+        if (JsonStr(json, "zip_url", szurl) &&
+            (szurl.rfind("https://github.com/1lbh1/ZoomLens/releases/download/", 0) == 0 ||
+             szurl.rfind("https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@", 0) == 0)) {
+            wchar_t wu[512] = L"";
+            MultiByteToWideChar(CP_UTF8, 0, szurl.c_str(), -1, wu, 512);
+            zipUrl = wu;
+        }
+    }
     std::wstring zip = dir + L"ZoomLens_new.zip";
     std::wstring unpack = dir + L"_upd\\";
     bool good = false;
@@ -1307,7 +1327,7 @@ static DWORD WINAPI UpdateWorker(LPVOID)
         UpdText(t);
         UpdProg(-1);
 
-        if (URLDownloadToFileW(nullptr, VER_ZIP_URL, zip.c_str(), 0, nullptr) != S_OK) {
+        if (URLDownloadToFileW(nullptr, (attempt == 1 ? zipUrl.c_str() : VER_ZIP_URL), zip.c_str(), 0, nullptr) != S_OK) {
             DeleteFileW(zip.c_str());
             InterlockedExchange(&g_updErr, 4);
             continue;
