@@ -7,8 +7,10 @@
 #include "guard_common.h"
 #include "ui_mini.h"
 
-#define REPAIR_VERSION L"1.1.1"
-#define ZIP_URL  L"https://github.com/1lbh1/ZoomLens/releases/latest/download/ZoomLens.zip"
+#define REPAIR_VERSION L"1.1.3"
+#define ZIP_URL  L"https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@main/update/ZoomLens.zip"
+#define VER_JSON_CDN L"https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@main/version.json"
+#define VER_JSON_RAW L"https://raw.githubusercontent.com/1lbh1/ZoomLens/main/version.json"
 #define WM_REPAIR_DONE (WM_APP + 7)
 
 static HWND  g_hwnd = nullptr;
@@ -63,6 +65,43 @@ static bool CopyDir(const std::wstring& from, const std::wstring& to)
     return ok;
 }
 
+// 下载地址优先用 version.json 里的 zip_url：/releases/latest 对预发布版本不生效
+static std::wstring ResolveZipUrl()
+{
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring jf = std::wstring(temp) + L"zl_ver.json";
+    DeleteFileW(jf.c_str());
+    const wchar_t* urls[2] = { VER_JSON_CDN, VER_JSON_RAW };
+    HRESULT hr = E_FAIL;
+    for (int i = 0; i < 2 && hr != S_OK; ++i) {
+        DeleteFileW(jf.c_str());
+        hr = URLDownloadToFileW(nullptr, urls[i], jf.c_str(), 0, nullptr);
+    }
+    if (hr != S_OK) return ZIP_URL;
+
+    HANDLE f = CreateFileW(jf.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { DeleteFileW(jf.c_str()); return ZIP_URL; }
+    char buf[8192] = {0};
+    DWORD rd = 0;
+    ReadFile(f, buf, sizeof(buf) - 1, &rd, nullptr);
+    CloseHandle(f);
+    DeleteFileW(jf.c_str());
+
+    std::string s(buf);
+    const std::string key = "\"zip_url\":\"";
+    size_t i = s.find(key);
+    if (i == std::string::npos) return ZIP_URL;
+    i += key.size();
+    size_t j = s.find('"', i);
+    if (j == std::string::npos) return ZIP_URL;
+    std::string url = s.substr(i, j - i);
+    if (url.rfind("https://github.com/1lbh1/ZoomLens/releases/download/", 0) != 0 &&
+        url.rfind("https://cdn.jsdelivr.net/gh/1lbh1/ZoomLens@", 0) != 0) return ZIP_URL;
+    wchar_t wu[512] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, wu, 512);
+    return wu;
+}
 static DWORD WINAPI RepairWorker(LPVOID)
 {
     wchar_t dir[MAX_PATH];
@@ -75,7 +114,8 @@ static DWORD WINAPI RepairWorker(LPVOID)
 
     SetStatus(L"正在下载完整程序…");
     DeleteFileW(zip.c_str());
-    HRESULT hr = URLDownloadToFileW(nullptr, ZIP_URL, zip.c_str(), 0, nullptr);
+    std::wstring url = ResolveZipUrl();
+    HRESULT hr = URLDownloadToFileW(nullptr, url.c_str(), zip.c_str(), 0, nullptr);
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (hr != S_OK || !GetFileAttributesExW(zip.c_str(), GetFileExInfoStandard, &fad) ||
         fad.nFileSizeLow < 50000) {
